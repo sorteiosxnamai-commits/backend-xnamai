@@ -9,7 +9,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from app.core.auth import verificar_token
+from app.core.auth import obter_workspace_context, verificar_token
 from app.core.permissions import requer_permissao
 from app.repositories.mercos_sync_repository import MercosSyncRepository
 from app.schemas.mercos import (
@@ -40,17 +40,18 @@ class MercosSyncRequest(BaseModel):
     confirmProduction: bool = False
 
 
-def _registrar_sync(tipo: str, mensagem: str, quantidade: int = 0) -> None:
-    sync_logs.registrar(tipo=tipo, mensagem=mensagem, quantidade=quantidade)
+def _registrar_sync(workspace_id: str, tipo: str, mensagem: str, quantidade: int = 0) -> None:
+    sync_logs.registrar(workspace_id=workspace_id, tipo=tipo, mensagem=mensagem, quantidade=quantidade)
 
 
-def _sincronizar_funil_apos_pedidos() -> str:
+def _sincronizar_funil_apos_pedidos(workspace_id: str) -> str:
     from app.services.funil_sync_service import funil_sync_service
 
     try:
-        resultado = funil_sync_service.sincronizar()
+        resultado = funil_sync_service.sincronizar(workspace_id)
         mensagem = resultado.get("message") or "Funil sincronizado."
         sync_logs.registrar(
+            workspace_id=workspace_id,
             tipo="funil",
             mensagem=mensagem,
             quantidade=resultado.get("dealsCreated") or 0,
@@ -59,7 +60,7 @@ def _sincronizar_funil_apos_pedidos() -> str:
         return mensagem
     except Exception as exc:
         aviso = f"Pedidos OK, mas funil não sincronizou: {exc}"
-        sync_logs.registrar(tipo="funil", mensagem=aviso, status="error")
+        sync_logs.registrar(workspace_id=workspace_id, tipo="funil", mensagem=aviso, status="error")
         return aviso
 
 
@@ -85,13 +86,13 @@ def _payload(model: BaseModel) -> dict:
 
 
 @router.get("/status")
-def get_mercos_status(autorizado=Depends(verificar_token)):
-    return mercos_status()
+def get_mercos_status(workspace=Depends(obter_workspace_context)):
+    return mercos_status(workspace["workspaceId"])
 
 
 @router.get("/logs")
-def get_mercos_logs(autorizado=Depends(verificar_token)):
-    return mercos_logs()
+def get_mercos_logs(workspace=Depends(obter_workspace_context)):
+    return mercos_logs(workspace["workspaceId"])
 
 
 @router.get("/homologacao")
@@ -129,6 +130,7 @@ def testar_conexao_mercos(autorizado=Depends(verificar_token)):
 @router.post("/sincronizar")
 def sincronizar_mercos(
     body: MercosSyncRequest,
+    workspace=Depends(obter_workspace_context),
     _: dict = _PERM_ESCRITA,
 ):
     tipo = body.type
@@ -139,35 +141,35 @@ def sincronizar_mercos(
         prefix = f"[{ambiente}] "
 
         if tipo == "customers":
-            resultado = cliente_service.sincronizar()
+            resultado = cliente_service.sincronizar(workspace["workspaceId"])
             qtd = resultado.get("clientes_sincronizados", 0)
             msg = f"{prefix}Clientes sincronizados: {qtd}"
-            _registrar_sync("customers", msg, qtd)
+            _registrar_sync(workspace["workspaceId"], "customers", msg, qtd)
             return {"success": True, "message": msg}
 
         if tipo == "products":
-            resultado = produto_service.sincronizar(incremental=False)
+            resultado = produto_service.sincronizar(workspace["workspaceId"], incremental=False)
             qtd = resultado.get("produtos_sincronizados", 0)
             msg = f"{prefix}Produtos sincronizados: {qtd} (nenhum apagado)"
-            _registrar_sync("products", msg, qtd)
+            _registrar_sync(workspace["workspaceId"], "products", msg, qtd)
             return {"success": True, "message": msg}
 
         if tipo == "orders":
-            resultado = pedido_service.sincronizar()
+            resultado = pedido_service.sincronizar(workspace["workspaceId"])
             qtd = resultado.get("pedidos_sincronizados", 0)
             msg = resultado.get("mensagem") or f"{prefix}Pedidos sincronizados: {qtd}"
-            funil_msg = _sincronizar_funil_apos_pedidos()
+            funil_msg = _sincronizar_funil_apos_pedidos(workspace["workspaceId"])
             return {
                 "success": True,
                 "message": f"{msg} {funil_msg}",
                 "resumo": resultado.get("resumo"),
             }
 
-        c = cliente_service.sincronizar()
+        c = cliente_service.sincronizar(workspace["workspaceId"])
         time.sleep(6)
-        p = produto_service.sincronizar(incremental=False)
+        p = produto_service.sincronizar(workspace["workspaceId"], incremental=False)
         time.sleep(6)
-        o = pedido_service.sincronizar(incremental=False)
+        o = pedido_service.sincronizar(workspace["workspaceId"], incremental=False)
         msg = (
             f"{prefix}Sincronização concluída — "
             f"clientes: {c.get('clientes_sincronizados', 0)}, "
@@ -175,11 +177,12 @@ def sincronizar_mercos(
             f"pedidos: {o.get('pedidos_sincronizados', 0)}"
         )
         _registrar_sync(
+            workspace["workspaceId"],
             "all",
             msg,
             (c.get("clientes_sincronizados", 0) + p.get("produtos_sincronizados", 0) + o.get("pedidos_sincronizados", 0)),
         )
-        funil_msg = _sincronizar_funil_apos_pedidos()
+        funil_msg = _sincronizar_funil_apos_pedidos(workspace["workspaceId"])
         return {"success": True, "message": f"{msg}. {funil_msg}", "resumo": o.get("resumo")}
     except HTTPException:
         raise
@@ -216,8 +219,11 @@ def alterar_cliente(cliente_id: int, dados: MercosClienteCreate, _: dict = _PERM
 
 
 @router.post("/clientes/sincronizar")
-def sincronizar_clientes(_: dict = _PERM_ESCRITA):
-    return cliente_service.sincronizar()
+def sincronizar_clientes(
+    workspace=Depends(obter_workspace_context),
+    _: dict = _PERM_ESCRITA,
+):
+    return cliente_service.sincronizar(workspace["workspaceId"])
 
 
 # --- Produtos ---
@@ -239,8 +245,11 @@ def criar_produto(dados: MercosProdutoCreate, _: dict = _PERM_ESCRITA):
 
 
 @router.post("/produtos/sincronizar")
-def sincronizar_produtos(_: dict = _PERM_ESCRITA):
-    return produto_service.sincronizar()
+def sincronizar_produtos(
+    workspace=Depends(obter_workspace_context),
+    _: dict = _PERM_ESCRITA,
+):
+    return produto_service.sincronizar(workspace["workspaceId"])
 
 
 # --- Pedidos ---

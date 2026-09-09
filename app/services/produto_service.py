@@ -15,11 +15,11 @@ class ProdutoService:
         self.repository = ProdutoRepository()
         self.sync_logs = MercosSyncRepository()
 
-    def sincronizar(self, *, incremental: bool = True):
+    def sincronizar(self, workspace_id: str, *, incremental: bool = True):
 
         alterado_apos = None
         if incremental:
-            alterado_apos = self.sync_logs.ultima_sincronizacao("products")
+            alterado_apos = self.sync_logs.ultima_sincronizacao(workspace_id, "products")
 
         produtos = self.mercos.listar_produtos(alterado_apos=alterado_apos)
 
@@ -41,7 +41,7 @@ class ProdutoService:
                 "ativo": produto.get("ativo"),
                 "ultima_alteracao": produto.get("ultima_alteracao"),
             }
-            self.repository.salvar(dados)
+            self.repository.salvar(workspace_id, dados)
             quantidade += 1
 
         cursor = MercosService.max_ultima_alteracao(produtos if isinstance(produtos, list) else [])
@@ -50,6 +50,7 @@ class ProdutoService:
             f"({'incremental' if alterado_apos else 'completo'}; nenhum apagado)."
         )
         self.sync_logs.registrar(
+            workspace_id=workspace_id,
             tipo="products",
             mensagem=mensagem,
             quantidade=quantidade,

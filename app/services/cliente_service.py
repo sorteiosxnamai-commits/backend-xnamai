@@ -10,10 +10,10 @@ class ClienteService:
         self.repository = ClienteRepository()
         self.sync_logs = MercosSyncRepository()
 
-    def sincronizar(self, *, incremental: bool = True):
+    def sincronizar(self, workspace_id: str, *, incremental: bool = True):
         alterado_apos = None
         if incremental:
-            alterado_apos = self.sync_logs.ultima_sincronizacao("customers")
+            alterado_apos = self.sync_logs.ultima_sincronizacao(workspace_id, "customers")
 
         clientes = self.mercos.listar_clientes(alterado_apos=alterado_apos)
 
@@ -58,12 +58,13 @@ class ClienteService:
                 "cep": cliente.get("cep")
             }
 
-            self.repository.salvar(dados)
+            self.repository.salvar(workspace_id, dados)
             quantidade += 1
 
         cursor = MercosService.max_ultima_alteracao(clientes)
         mensagem = f"Clientes sincronizados: {quantidade}."
         self.sync_logs.registrar(
+            workspace_id=workspace_id,
             tipo="customers",
             mensagem=mensagem,
             quantidade=quantidade,

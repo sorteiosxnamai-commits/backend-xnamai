@@ -79,8 +79,8 @@ class PedidoService:
             dados["produto_codigo"] = produto_codigo
         return dados
 
-    def resumo_situacoes(self) -> dict:
-        rows = self.repository.listar()
+    def resumo_situacoes(self, workspace_id: str) -> dict:
+        rows = self.repository.listar(workspace_id)
         breakdown: dict[str, dict] = {}
         retained = 0.0
 
@@ -110,10 +110,10 @@ class PedidoService:
             "allOrdersProcessing": processing_only,
         }
 
-    def sincronizar(self, *, incremental: bool = True) -> dict:
+    def sincronizar(self, workspace_id: str, *, incremental: bool = True) -> dict:
         alterado_apos = None
         if incremental:
-            alterado_apos = self.sync_logs.ultima_sincronizacao("orders")
+            alterado_apos = self.sync_logs.ultima_sincronizacao(workspace_id, "orders")
 
         pedidos = self.mercos.listar_pedidos(alterado_apos=alterado_apos)
 
@@ -123,10 +123,10 @@ class PedidoService:
         quantidade = 0
 
         for pedido in pedidos:
-            self.repository.salvar(self._mapear_pedido(pedido))
+            self.repository.salvar(workspace_id, self._mapear_pedido(pedido))
             quantidade += 1
 
-        resumo = self.resumo_situacoes()
+        resumo = self.resumo_situacoes(workspace_id)
         cursor = MercosService.max_ultima_alteracao(pedidos if isinstance(pedidos, list) else [])
         mensagem = f"Pedidos sincronizados: {quantidade}."
         if resumo["allOrdersProcessing"]:
@@ -139,6 +139,7 @@ class PedidoService:
             mensagem += f" Receita retida: R$ {resumo['retainedRevenue']:,.2f}.".replace(",", "X").replace(".", ",").replace("X", ".")
 
         self.sync_logs.registrar(
+            workspace_id=workspace_id,
             tipo="orders",
             mensagem=mensagem,
             quantidade=quantidade,
