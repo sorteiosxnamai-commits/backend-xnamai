@@ -9,8 +9,15 @@ from app.config.settings import (
     META_PHONE_NUMBER_ID,
     META_WEBHOOK_VERIFY_TOKEN,
     PUBLIC_API_URL,
+    whatsapp_provider_ativo,
 )
 from app.providers.whatsapp_meta import WhatsAppMetaProvider, whatsapp_meta_configurado
+from app.providers.whatsapp_ycloud import (
+    EVENTO_INBOUND,
+    EVENTO_STATUS,
+    WhatsAppYCloudProvider,
+    normalizar_inbound_ycloud,
+)
 from app.repositories.conversa_repository import ConversaRepository
 from app.repositories.mensagem_repository import MensagemRepository
 from app.repositories.platform_repository import PlatformRepository
@@ -33,7 +40,9 @@ class WhatsAppService:
         self.conversas = ConversaRepository()
         self.mensagens = MensagemRepository()
 
-    def _provider_for_canal(self, canal: dict | None) -> WhatsAppMetaProvider:
+    def _provider_for_canal(self, canal: dict | None) -> WhatsAppMetaProvider | WhatsAppYCloudProvider:
+        if whatsapp_provider_ativo() == "ycloud":
+            return WhatsAppYCloudProvider()
         token = (canal or {}).get("access_token") or META_ACCESS_TOKEN
         phone_id = (canal or {}).get("phone_number_id") or META_PHONE_NUMBER_ID
         return WhatsAppMetaProvider(access_token=token, phone_number_id=phone_id)
@@ -80,16 +89,22 @@ class WhatsAppService:
         display_phone: str | None = None,
         waba_id: str | None = None,
     ) -> dict:
-        phone_id = phone_number_id or META_PHONE_NUMBER_ID
+        ativo = whatsapp_provider_ativo()
         token = access_token or META_ACCESS_TOKEN
-        provider = WhatsAppMetaProvider(access_token=token, phone_number_id=phone_id)
+        if ativo == "ycloud":
+            provider = WhatsAppYCloudProvider()
+            # canais.phone_number_id guarda o número de negócio usado no roteamento inbound.
+            phone_id = phone_number_id or provider.from_number
+        else:
+            phone_id = phone_number_id or META_PHONE_NUMBER_ID
+            provider = WhatsAppMetaProvider(access_token=token, phone_number_id=phone_id)
         test = provider.testar_conexao() if provider.configurado() else {"ok": False}
 
         canal_existente = self._resolve_canal(phone_id)
         dados = {
             "type": "whatsapp",
             "name": name.strip(),
-            "provider": "meta",
+            "provider": ativo,
             "provider_status": "active" if test.get("ok") else "pending",
             "connected": bool(test.get("ok")),
             "phone_number_id": phone_id,
@@ -234,6 +249,104 @@ class WhatsAppService:
         provider_status = status.get("status")
         if provider_status:
             self.mensagens.atualizar_por_external_id(workspace_id, external_id, {"provider_status": provider_status})
+
+    # --- YCloud: parsing próprio, pipeline compartilhado com a Meta ---
+
+    def processar_webhook_ycloud(self, payload: dict) -> dict:
+        event_type = str(payload.get("type") or "")
+
+        if event_type == EVENTO_INBOUND:
+            return self._processar_inbound_ycloud(payload)
+        if event_type == EVENTO_STATUS:
+            return self._processar_status_ycloud(payload)
+
+        logger.info("provider=ycloud event_type=%s ignorado", event_type or "desconhecido")
+        return {"processed": 0, "ignored": event_type or "desconhecido"}
+
+    def _processar_inbound_ycloud(self, payload: dict) -> dict:
+        normalizado = normalizar_inbound_ycloud(payload.get("whatsappInboundMessage"))
+        if not normalizado:
+            logger.warning("provider=ycloud direction=inbound descartado: payload sem remetente")
+            return {"processed": 0}
+
+        message = normalizado["message"]
+        canal = self._resolve_canal_ycloud(normalizado.get("to"))
+        if not canal:
+            logger.warning(
+                "provider=ycloud direction=inbound sem canal para to=%s",
+                _mask(str(normalizado.get("to") or "")),
+            )
+            return {"processed": 0}
+
+        workspace_id = str(canal.get("workspace_id") or "").strip()
+        if not workspace_id:
+            logger.error("provider=ycloud direction=inbound rejeitado: canal sem workspace_id")
+            return {"processed": 0}
+
+        logger.info(
+            "provider=ycloud direction=inbound event_type=%s message_id=%s type=%s",
+            EVENTO_INBOUND,
+            message.get("id"),
+            message.get("type"),
+        )
+
+        # Mesmo núcleo usado pela Meta: idempotência, conversa, persistência e chatbot.
+        processado = self._processar_mensagem_inbound(
+            canal,
+            message,
+            normalizado["contacts"],
+            workspace_id,
+        )
+        return {"processed": 1 if processado else 0}
+
+    def _processar_status_ycloud(self, payload: dict) -> dict:
+        mensagem = payload.get("whatsappMessage") or {}
+        provider_status = mensagem.get("status")
+        if not provider_status:
+            return {"processed": 0}
+
+        canal = self._resolve_canal_ycloud(mensagem.get("from")) or self._resolve_canal_ycloud(
+            mensagem.get("to")
+        )
+        workspace_id = str((canal or {}).get("workspace_id") or "").strip()
+        if not workspace_id:
+            logger.info("provider=ycloud event_type=%s sem canal correspondente", EVENTO_STATUS)
+            return {"processed": 0}
+
+        atualizados = 0
+        # O external_id gravado no envio é o id YCloud; wamid entra como alternativa.
+        for external_id in (mensagem.get("id"), mensagem.get("wamid")):
+            if not external_id:
+                continue
+            self.mensagens.atualizar_por_external_id(
+                workspace_id, str(external_id), {"provider_status": provider_status}
+            )
+            atualizados = 1
+
+        logger.info(
+            "provider=ycloud event_type=%s message_id=%s status=%s",
+            EVENTO_STATUS,
+            mensagem.get("id"),
+            provider_status,
+        )
+        return {"processed": atualizados}
+
+    def _resolve_canal_ycloud(self, numero: str | None) -> dict | None:
+        """Casa o número de negócio da YCloud com canais.phone_number_id."""
+        bruto = str(numero or "").strip()
+        if not bruto:
+            return None
+
+        digitos = "".join(ch for ch in bruto if ch.isdigit())
+        candidatos = [bruto]
+        if digitos:
+            candidatos += [f"+{digitos}", digitos]
+
+        for candidato in dict.fromkeys(c for c in candidatos if c):
+            canal = self.canais.get_canal_by_phone_number_id(candidato)
+            if canal:
+                return canal
+        return None
 
     def _extrair_conteudo(self, message: dict) -> str:
         msg_type = message.get("type")

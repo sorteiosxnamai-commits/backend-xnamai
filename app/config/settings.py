@@ -45,6 +45,13 @@ JWT_ALGORITHM = "HS256"
 JWT_ACCESS_MINUTES = int(os.getenv("JWT_ACCESS_MINUTES", "30"))
 JWT_REFRESH_DAYS = int(os.getenv("JWT_REFRESH_DAYS", "7"))
 
+def em_producao() -> bool:
+    return bool(
+        os.getenv("RENDER")
+        or os.getenv("ENVIRONMENT", "").strip().lower() in ("production", "prod")
+    )
+
+
 _JWT_SECRETS_FRACOS = frozenset({
     "",
     "xnamai_secret_key_dev_only",
@@ -89,6 +96,19 @@ META_WEBHOOK_VERIFY_TOKEN = os.getenv("META_WEBHOOK_VERIFY_TOKEN", "pulsedesk_wh
 META_API_VERSION = os.getenv("META_API_VERSION", "v21.0")
 PUBLIC_API_URL = os.getenv("PUBLIC_API_URL", "http://localhost:8000")
 NITRUS_INTERNAL_API_TOKEN = os.getenv("NITRUS_INTERNAL_API_TOKEN")
+
+# Transporte WhatsApp: "meta" (default histórico) ou "ycloud".
+# Ambientes que não definem a variável continuam na Meta.
+WHATSAPP_PROVIDER = os.getenv("WHATSAPP_PROVIDER", "meta")
+YCLOUD_API_KEY = os.getenv("YCLOUD_API_KEY", "")
+YCLOUD_WEBHOOK_SECRET = os.getenv("YCLOUD_WEBHOOK_SECRET", "")
+YCLOUD_WHATSAPP_FROM = os.getenv("YCLOUD_WHATSAPP_FROM", "")
+YCLOUD_BASE_URL = os.getenv("YCLOUD_BASE_URL", "https://api.ycloud.com/v2")
+
+
+def whatsapp_provider_ativo() -> str:
+    """meta | ycloud — lido em runtime para não congelar o valor no import."""
+    return "ycloud" if (WHATSAPP_PROVIDER or "").strip().lower() == "ycloud" else "meta"
 
 # ETL agendado (Render Cron) — sync Mercos → Supabase sem sobrecarregar a API
 ETL_CRON_SECRET = os.getenv("ETL_CRON_SECRET", "")

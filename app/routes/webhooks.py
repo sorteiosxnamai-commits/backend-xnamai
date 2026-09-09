@@ -1,10 +1,14 @@
 import json
+import logging
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.config.settings import META_WEBHOOK_VERIFY_TOKEN
 from app.providers.whatsapp_meta import WhatsAppMetaProvider
+from app.providers.whatsapp_ycloud import WhatsAppYCloudProvider
 from app.services.whatsapp_service import whatsapp_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -52,4 +56,31 @@ async def receber_webhook_whatsapp(request: Request):
 
     payload = json.loads(body)
     result = whatsapp_service.processar_webhook(payload)
+    return {"success": True, **result}
+
+
+@router.post("/webhooks/ycloud/whatsapp")
+async def receber_webhook_ycloud(request: Request):
+    """Transporte YCloud. A rota Meta em /webhooks/whatsapp segue intacta."""
+    body = await request.body()
+    signature = request.headers.get("YCloud-Signature")
+
+    # Assinatura sempre sobre os bytes crus, antes de qualquer desserialização.
+    if not WhatsAppYCloudProvider().verificar_assinatura(body, signature):
+        raise HTTPException(status_code=401, detail="Assinatura YCloud inválida")
+
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Payload YCloud inválido") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload YCloud inválido")
+
+    try:
+        result = whatsapp_service.processar_webhook_ycloud(payload)
+    except Exception as exc:
+        # Nunca devolver 5xx para a YCloud por falha de processamento: geraria reentrega.
+        logger.exception("provider=ycloud falha ao processar webhook: %s", exc)
+        return {"success": False, "processed": 0}
+
     return {"success": True, **result}
